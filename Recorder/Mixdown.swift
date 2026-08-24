@@ -26,10 +26,12 @@ nonisolated enum MixdownError: LocalizedError {
     }
 }
 
-/// Combines the two captured streams into one stereo WAV.
+/// Turns what was captured into one finished stereo WAV.
 ///
-/// The microphone goes hard left and the call goes hard right, so the two
-/// voices stay separable afterwards and can never clip each other by summing.
+/// In Conversation mode that means two streams: the microphone goes hard left
+/// and the call goes hard right, so the two voices stay separable afterwards
+/// and can never clip each other by summing. In System Audio mode there is only
+/// one stream and its own two channels are kept as they were.
 ///
 /// This runs after recording stops rather than live. Mixing live would need a
 /// ring buffer, a latency budget, and a drift-correcting resampler running for
@@ -66,12 +68,34 @@ nonisolated enum Mixdown {
         // final step into a plain interleave of two files that are guaranteed
         // to share a rate and a length.
         progress("Resampling your microphone")
-        try renderStem(microphone, to: leftURL, totalFrames: totalFrames)
+        try render(microphone, to: leftURL, totalFrames: totalFrames, channels: 1, bitDepth: 32, isFloat: true)
         progress("Resampling the call audio")
-        try renderStem(system, to: rightURL, totalFrames: totalFrames)
+        try render(system, to: rightURL, totalFrames: totalFrames, channels: 1, bitDepth: 32, isFloat: true)
 
         progress("Writing the stereo file")
         try interleave(left: leftURL, right: rightURL, to: output)
+
+        return MixdownResult(url: output, duration: Double(totalFrames) / sampleRate)
+    }
+
+    /// Writes the system audio on its own, keeping its left and right channels
+    /// as they were played.
+    ///
+    /// This is the whole job in System Audio mode. There is no second stream to
+    /// place against it, so the two-stem detour is skipped and the segments go
+    /// straight into the finished file.
+    @concurrent
+    static func runStereo(
+        system: [RecordedSegment],
+        to output: URL,
+        progress: @Sendable (String) -> Void = { _ in }
+    ) async throws -> MixdownResult {
+        let totalFrames = try totalFrameCount(system)
+        guard totalFrames > 0 else { throw MixdownError.nothingRecorded }
+
+        progress("Writing the stereo file")
+        try? FileManager.default.removeItem(at: output)
+        try render(system, to: output, totalFrames: totalFrames, channels: 2, bitDepth: 16, isFloat: false)
 
         return MixdownResult(url: output, duration: Double(totalFrames) / sampleRate)
     }
@@ -88,30 +112,38 @@ nonisolated enum Mixdown {
         return total
     }
 
-    /// Writes one side as 48 kHz mono float32, silence-padded to `totalFrames`.
-    private static func renderStem(
+    /// Writes a run of segments as one 48 kHz file, silence-padded to
+    /// `totalFrames` so every rendered side ends up exactly the same length.
+    private static func render(
         _ segments: [RecordedSegment],
         to url: URL,
-        totalFrames: AVAudioFramePosition
+        totalFrames: AVAudioFramePosition,
+        channels: AVAudioChannelCount,
+        bitDepth: Int,
+        isFloat: Bool
     ) throws {
         try? FileManager.default.removeItem(at: url)
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: sampleRate,
-            AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 32,
-            AVLinearPCMIsFloatKey: true,
+            AVNumberOfChannelsKey: channels,
+            AVLinearPCMBitDepthKey: bitDepth,
+            AVLinearPCMIsFloatKey: isFloat,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false,
         ]
         let out = try AVAudioFile(
             forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false
         )
-        guard let silence = AVAudioPCMBuffer(pcmFormat: out.processingFormat, frameCapacity: blockFrames) else {
+        guard let silence = AVAudioPCMBuffer(pcmFormat: out.processingFormat, frameCapacity: blockFrames),
+              let silenceChannels = silence.floatChannelData
+        else {
             throw MixdownError.nothingRecorded
         }
         silence.frameLength = blockFrames
-        vDSP_vclr(silence.floatChannelData![0], 1, vDSP_Length(blockFrames))
+        for channel in 0..<Int(channels) {
+            vDSP_vclr(silenceChannels[channel], 1, vDSP_Length(blockFrames))
+        }
 
         var written: AVAudioFramePosition = 0
         for segment in segments.sorted(by: { $0.startSeconds < $1.startSeconds }) {
@@ -140,13 +172,14 @@ nonisolated enum Mixdown {
         silence.frameLength = blockFrames
     }
 
-    /// Resamples one segment to 48 kHz, averages it down to mono, appends it.
+    /// Resamples one segment to 48 kHz, maps it to the output's channel count,
+    /// appends it.
     ///
-    /// Sample rate conversion and channel downmix are done as two separate
+    /// Sample rate conversion and channel mapping are done as two separate
     /// steps on purpose. `AVAudioConverter` will do both at once, but its
-    /// stereo-to-mono behaviour depends on channel layouts we do not control
-    /// here — the microphone's layout comes from whatever device is plugged in.
-    /// Averaging by hand is predictable.
+    /// channel behaviour depends on channel layouts we do not control here —
+    /// the microphone's layout comes from whatever device is plugged in. Doing
+    /// it by hand is predictable.
     private static func appendResampled(_ file: AVAudioFile, to out: AVAudioFile) throws -> AVAudioFramePosition {
         let input = file.processingFormat
         guard let staged = AVAudioFormat(
@@ -160,7 +193,7 @@ nonisolated enum Mixdown {
 
         guard let readBuffer = AVAudioPCMBuffer(pcmFormat: input, frameCapacity: blockFrames),
               let stagedBuffer = AVAudioPCMBuffer(pcmFormat: staged, frameCapacity: blockFrames * 2),
-              let monoBuffer = AVAudioPCMBuffer(pcmFormat: out.processingFormat, frameCapacity: blockFrames * 2)
+              let mappedBuffer = AVAudioPCMBuffer(pcmFormat: out.processingFormat, frameCapacity: blockFrames * 2)
         else {
             throw MixdownError.converterUnavailable(from: input, to: out.processingFormat)
         }
@@ -176,9 +209,9 @@ nonisolated enum Mixdown {
             if let conversionError { throw conversionError }
 
             if stagedBuffer.frameLength > 0 {
-                downmix(stagedBuffer, into: monoBuffer)
-                try out.write(from: monoBuffer)
-                produced += AVAudioFramePosition(monoBuffer.frameLength)
+                remap(stagedBuffer, into: mappedBuffer)
+                try out.write(from: mappedBuffer)
+                produced += AVAudioFramePosition(mappedBuffer.frameLength)
             }
 
             if status == .endOfStream || status == .error { break }
@@ -227,21 +260,38 @@ nonisolated enum Mixdown {
         }
     }
 
-    private static func downmix(_ source: AVAudioPCMBuffer, into destination: AVAudioPCMBuffer) {
+    /// Moves a buffer onto the output's channel count.
+    ///
+    /// To one channel it is an average of everything, which is what the two
+    /// stems need. To two or more it is a straight copy, with a mono source
+    /// repeated into every channel and any channel past the output's count
+    /// dropped. That keeps System Audio mode's left and right exactly as they
+    /// were played rather than folding them together.
+    private static func remap(_ source: AVAudioPCMBuffer, into destination: AVAudioPCMBuffer) {
         let frames = vDSP_Length(source.frameLength)
         destination.frameLength = source.frameLength
         guard let src = source.floatChannelData, let dst = destination.floatChannelData else { return }
 
-        let channels = Int(source.format.channelCount)
-        if channels == 1 {
+        let sourceChannels = Int(source.format.channelCount)
+        let destinationChannels = Int(destination.format.channelCount)
+
+        guard destinationChannels == 1 else {
+            for channel in 0..<destinationChannels {
+                let take = min(channel, sourceChannels - 1)
+                dst[channel].update(from: src[take], count: Int(source.frameLength))
+            }
+            return
+        }
+
+        if sourceChannels == 1 {
             dst[0].update(from: src[0], count: Int(source.frameLength))
             return
         }
         vDSP_vclr(dst[0], 1, frames)
-        for channel in 0..<channels {
+        for channel in 0..<sourceChannels {
             vDSP_vadd(dst[0], 1, src[channel], 1, dst[0], 1, frames)
         }
-        var scale = 1 / Float(channels)
+        var scale = 1 / Float(sourceChannels)
         vDSP_vsmul(dst[0], 1, &scale, dst[0], 1, frames)
     }
 

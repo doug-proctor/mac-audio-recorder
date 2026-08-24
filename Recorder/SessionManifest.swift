@@ -18,6 +18,20 @@ nonisolated struct SessionManifest: Codable, Sendable, Identifiable, Equatable {
     let startedAt: Date
     var microphone: [RecordedSegment] = []
     var system: [RecordedSegment] = []
+    /// Absent in manifests written before there were two modes. Those were all
+    /// conversations, which is what an unreadable value falls back to.
+    private var modeName: String?
+
+    init(outputPath: String, startedAt: Date, mode: RecordingMode) {
+        self.outputPath = outputPath
+        self.startedAt = startedAt
+        self.modeName = mode.rawValue
+    }
+
+    /// Which mixdown finishes this recording.
+    var mode: RecordingMode {
+        modeName.flatMap(RecordingMode.init(rawValue:)) ?? .conversation
+    }
 
     var id: String { outputPath }
     var outputURL: URL { URL(fileURLWithPath: outputPath) }

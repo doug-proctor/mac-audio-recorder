@@ -11,24 +11,63 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // Shown on the picker as well, so an interrupted recording is
+            // offered back before anything else is decided.
             if !session.pendingRecoveries.isEmpty {
                 recoveryBanner
                 Divider()
             }
-            HStack(spacing: 0) {
-                controls
-                    .frame(width: 280)
-                    .padding(20)
-                Divider()
-                VStack(spacing: 0) {
-                    GuidePanel(session: session)
-                    Divider()
-                    TranscriptPanel(session: session)
-                }
+            if let mode = session.mode {
+                recorder(mode)
+            } else {
+                ModePicker(session: session)
             }
         }
-        .frame(minWidth: 760, minHeight: 480)
-        .task { await session.prepareSpeechModel() }
+        .frame(minWidth: session.mode == .conversation ? 760 : 420, minHeight: 480)
+        .task { session.prepareLaunch() }
+    }
+
+    /// The recording screen. The guide and transcript only exist in
+    /// Conversation mode, so in System Audio mode the controls are all there is.
+    private func recorder(_ mode: RecordingMode) -> some View {
+        VStack(spacing: 0) {
+            if mode.transcribes {
+                HStack(spacing: 0) {
+                    leftColumn(mode).frame(width: 280)
+                    Divider()
+                    VStack(spacing: 0) {
+                        GuidePanel(session: session)
+                        Divider()
+                        TranscriptPanel(session: session)
+                    }
+                }
+            } else {
+                leftColumn(mode)
+                    .frame(maxWidth: 420)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    private func leftColumn(_ mode: RecordingMode) -> some View {
+        VStack(spacing: 0) {
+            modeHeader(mode)
+            Divider()
+            controls(mode)
+                .padding(20)
+        }
+    }
+
+    private func modeHeader(_ mode: RecordingMode) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: mode.symbol).font(.caption).foregroundStyle(.secondary)
+            Text(mode.title).font(.callout.weight(.medium))
+            Spacer(minLength: 8)
+            Button("Change") { session.clearMode() }
+                .buttonStyle(.link).font(.caption)
+                .disabled(session.phase.isRecording || session.phase.isBusy)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
     }
 
     /// Recordings whose mixdown never ran. The audio is on disk and complete;
@@ -68,7 +107,7 @@ struct ContentView: View {
 
     // MARK: Left column
 
-    private var controls: some View {
+    private func controls(_ mode: RecordingMode) -> some View {
         VStack(spacing: 16) {
             Text(elapsedText)
                 .font(.system(size: 42, weight: .regular, design: .monospaced))
@@ -77,8 +116,8 @@ struct ContentView: View {
                 .foregroundStyle(session.phase.isRecording ? Color.red : Color.primary)
 
             VStack(spacing: 6) {
-                LevelMeter(label: "You", level: session.meterYou)
-                LevelMeter(label: "Them", level: session.meterThem)
+                LevelMeter(label: mode.meterLabels.0, level: session.meterLeft)
+                LevelMeter(label: mode.meterLabels.1, level: session.meterRight)
             }
             .opacity(session.phase.isRecording ? 1 : 0.4)
 
@@ -101,7 +140,7 @@ struct ContentView: View {
                 }
             }
 
-            if let summary = session.assets.readiness.summary {
+            if mode.transcribes, let summary = session.assets.readiness.summary {
                 statusLine(summary, symbol: "waveform.badge.exclamationmark", tint: .secondary)
             }
             if let notice = session.notice {
@@ -158,6 +197,73 @@ struct ContentView: View {
         let seconds = total % 60
         if hours > 0 { return String(format: "%d:%02d:%02d", hours, minutes, seconds) }
         return String(format: "%02d:%02d", minutes, seconds)
+    }
+}
+
+// MARK: - Mode picker
+
+/// The first thing the app shows. The choice decides what is captured, not
+/// just what is displayed, so it is made before a recording starts.
+struct ModePicker: View {
+    let session: RecordingSession
+
+    var body: some View {
+        VStack(spacing: 20) {
+            VStack(spacing: 4) {
+                Text("What are you recording?").font(.title2.weight(.semibold))
+                Text("You can change this later, but not while a recording is running.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.top, 8)
+
+            ForEach(RecordingMode.allCases) { mode in
+                Button { session.choose(mode) } label: {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: mode.symbol)
+                            .font(.title2)
+                            .frame(width: 30)
+                            .foregroundStyle(Color.accentColor)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(mode.title).font(.headline)
+                            Text(mode.summary)
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .multilineTextAlignment(.leading)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(
+                    RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10).strokeBorder(.separator)
+                )
+                .disabled(session.phase.isBusy)
+                .opacity(session.phase.isBusy ? 0.5 : 1)
+            }
+
+            if case .finishing(let message) = session.phase {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("\(message)…").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let message = session.errorMessage {
+                Label(message, systemImage: "xmark.octagon.fill")
+                    .font(.caption).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(24)
+        .frame(maxWidth: 520)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 }
 

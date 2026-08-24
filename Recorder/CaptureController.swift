@@ -38,6 +38,9 @@ nonisolated enum CaptureError: LocalizedError {
 /// Everything one finished capture produced, including the counters, which
 /// must be read before the writers are released.
 nonisolated struct CaptureOutcome: Sendable {
+    /// False in System Audio mode, where there was no microphone writer and so
+    /// nothing to report about one.
+    var capturedMicrophone = false
     var microphoneSegments: [RecordedSegment] = []
     var systemSegments: [RecordedSegment] = []
     var microphoneStats = StreamStats()
@@ -59,13 +62,15 @@ final class CaptureController: NSObject, SCStreamDelegate {
     private let log = Logger(subsystem: "com.dougproctor.recorder", category: "capture")
 
     /// `configureWriters` runs after the writers exist but before any audio
-    /// flows, which is the only safe window to attach transcription.
+    /// flows, which is the only safe window to attach transcription. It is
+    /// handed only the writers this mode created.
     func start(
+        mode: RecordingMode,
         baseURL: URL,
         timeline: SessionTimeline,
-        configureWriters: (StreamWriter, StreamWriter) async -> Void = { _, _ in }
+        configureWriters: ([StreamWriter]) async -> Void = { _ in }
     ) async throws {
-        try await Self.ensurePermissions()
+        try await Self.ensurePermissions(microphone: mode.capturesMicrophone)
 
         let content = try await SCShareableContent.excludingDesktopWindows(
             false, onScreenWindowsOnly: false
@@ -77,19 +82,22 @@ final class CaptureController: NSObject, SCStreamDelegate {
         configuration.sampleRate = Int(Mixdown.sampleRate)
         configuration.channelCount = 2
         configuration.excludesCurrentProcessAudio = true
-        configuration.captureMicrophone = true
-        // Set the device explicitly. Apple documents no behaviour for leaving
-        // this nil, and the microphone stream ignores the sample rate and
-        // channel count above regardless — it arrives in the device's own
-        // format, which is why the writers segment on format change.
-        let inputDevice = AVCaptureDevice.default(for: .audio)
-        configuration.microphoneCaptureDeviceID = inputDevice?.uniqueID
-        log.notice(
-            """
-            microphone device: \(inputDevice?.localizedName ?? "none found", privacy: .public) \
-            id \(inputDevice?.uniqueID ?? "nil", privacy: .public)
-            """
-        )
+        configuration.captureMicrophone = mode.capturesMicrophone
+        if mode.capturesMicrophone {
+            // Set the device explicitly. Apple documents no behaviour for
+            // leaving this nil, and the microphone stream ignores the sample
+            // rate and channel count above regardless — it arrives in the
+            // device's own format, which is why the writers segment on format
+            // change.
+            let inputDevice = AVCaptureDevice.default(for: .audio)
+            configuration.microphoneCaptureDeviceID = inputDevice?.uniqueID
+            log.notice(
+                """
+                microphone device: \(inputDevice?.localizedName ?? "none found", privacy: .public) \
+                id \(inputDevice?.uniqueID ?? "nil", privacy: .public)
+                """
+            )
+        }
         // The video path cannot be switched off, so make it as small and as
         // infrequent as the API allows. No video output is ever added.
         configuration.width = 2
@@ -100,16 +108,18 @@ final class CaptureController: NSObject, SCStreamDelegate {
         let system = StreamWriter(
             kind: .system, outputType: .audio, baseURL: baseURL, timeline: timeline
         )
-        let microphone = StreamWriter(
-            kind: .microphone, outputType: .microphone, baseURL: baseURL, timeline: timeline
-        )
+        let microphone = mode.capturesMicrophone
+            ? StreamWriter(kind: .microphone, outputType: .microphone, baseURL: baseURL, timeline: timeline)
+            : nil
 
-        await configureWriters(microphone, system)
+        await configureWriters([microphone, system].compactMap(\.self))
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try stream.addStreamOutput(system, type: .audio, sampleHandlerQueue: system.queue)
-        try stream.addStreamOutput(microphone, type: .microphone, sampleHandlerQueue: microphone.queue)
+        if let microphone {
+            try stream.addStreamOutput(microphone, type: .microphone, sampleHandlerQueue: microphone.queue)
+        }
         try await stream.startCapture()
 
         self.stream = stream
@@ -139,6 +149,7 @@ final class CaptureController: NSObject, SCStreamDelegate {
         // Drain each writer on its own queue rather than blocking the main
         // actor on a dispatch queue that may be mid-write.
         var outcome = CaptureOutcome()
+        outcome.capturedMicrophone = microphone != nil
         outcome.microphoneSegments = await drain(microphone)
         outcome.systemSegments = await drain(system)
         // Read the counters before letting the writers go, not after.
@@ -147,7 +158,9 @@ final class CaptureController: NSObject, SCStreamDelegate {
         microphone = nil
         system = nil
 
-        log.notice("microphone: \(String(describing: outcome.microphoneStats), privacy: .public)")
+        if outcome.capturedMicrophone {
+            log.notice("microphone: \(String(describing: outcome.microphoneStats), privacy: .public)")
+        }
         log.notice("system audio: \(String(describing: outcome.systemStats), privacy: .public)")
         return outcome
     }
@@ -189,11 +202,13 @@ final class CaptureController: NSObject, SCStreamDelegate {
         }
     }
 
-    private static func ensurePermissions() async throws {
+    /// System Audio mode never opens the microphone, so it never asks for it.
+    private static func ensurePermissions(microphone: Bool) async throws {
         guard CGPreflightScreenCaptureAccess() else {
             CGRequestScreenCaptureAccess()
             throw CaptureError.screenRecordingDenied
         }
+        guard microphone else { return }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             break

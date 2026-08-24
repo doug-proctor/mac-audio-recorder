@@ -43,10 +43,15 @@ final class RecordingSession {
     /// the finished one, so refuse to start without real headroom.
     private static let requiredFreeBytes: Int64 = 3_000_000_000
 
+    /// Nil until the user picks a mode, which is the first thing the app asks.
+    private(set) var mode: RecordingMode?
     private(set) var phase: Phase = .idle
     private(set) var elapsed: TimeInterval = 0
-    private(set) var meterYou: Double = 0
-    private(set) var meterThem: Double = 0
+    /// The two meters, named for the channels they end up in. In Conversation
+    /// mode that is your microphone and the call; in System Audio mode it is
+    /// the left and right of what is playing.
+    private(set) var meterLeft: Double = 0
+    private(set) var meterRight: Double = 0
     private(set) var lastOutputURL: URL?
     private(set) var notice: String?
     var errorMessage: String?
@@ -77,11 +82,29 @@ final class RecordingSession {
         }
     }
 
-    /// Run once at launch. Downloading a speech model must never be something
-    /// the user waits for at Record.
-    func prepareSpeechModel() async {
+    /// Run once at launch, before a mode has been picked.
+    func prepareLaunch() {
         refreshRecoveries()
-        await assets.prepare()
+    }
+
+    /// Picks the mode and, for Conversation, starts fetching the speech model.
+    /// Downloading it must never be something the user waits for at Record, and
+    /// System Audio mode never needs it at all.
+    func choose(_ mode: RecordingMode) {
+        guard !phase.isRecording, !phase.isBusy else { return }
+        self.mode = mode
+        errorMessage = nil
+        notice = nil
+        guard mode.transcribes else { return }
+        Task { await assets.prepare() }
+    }
+
+    /// Back to the mode picker. Only offered when nothing is in flight.
+    func clearMode() {
+        guard !phase.isRecording, !phase.isBusy else { return }
+        mode = nil
+        errorMessage = nil
+        notice = nil
     }
 
     // MARK: Interrupted sessions
@@ -97,15 +120,24 @@ final class RecordingSession {
     func recover(_ manifest: SessionManifest) async {
         guard !phase.isRecording, !phase.isBusy else { return }
         phase = .finishing("Finishing the interrupted recording")
+        let report: @Sendable (String) -> Void = { [weak self] message in
+            Task { @MainActor in self?.phase = .finishing(message) }
+        }
         do {
-            let result = try await Mixdown.run(
-                microphone: manifest.microphone,
-                system: manifest.system,
-                to: manifest.outputURL,
-                progress: { [weak self] message in
-                    Task { @MainActor in self?.phase = .finishing(message) }
-                }
-            )
+            let result: MixdownResult
+            switch manifest.mode {
+            case .systemAudio:
+                result = try await Mixdown.runStereo(
+                    system: manifest.system, to: manifest.outputURL, progress: report
+                )
+            case .conversation:
+                result = try await Mixdown.run(
+                    microphone: manifest.microphone,
+                    system: manifest.system,
+                    to: manifest.outputURL,
+                    progress: report
+                )
+            }
             manifest.removeFiles()
             SessionRegistry.unregister(manifest)
             lastOutputURL = result.url
@@ -143,11 +175,12 @@ final class RecordingSession {
     // MARK: Start
 
     private func start() async {
+        guard let mode else { return }
         errorMessage = nil
         notice = nil
         phase = .preparing
 
-        guard let url = askWhereToSave() else {
+        guard let url = askWhereToSave(for: mode) else {
             phase = .idle
             return
         }
@@ -161,29 +194,35 @@ final class RecordingSession {
         outputURL = url
         transcript.clear()
         transcribers = []
+        // Cleared so a transcript from an earlier conversation is not shown
+        // beside a System Audio recording that never produced one.
+        lastTranscriptURL = nil
 
         // Written before anything can go wrong, so a force quit or a power cut
         // still leaves enough on disk to finish the job later.
-        let session = SessionManifest(outputPath: url.path, startedAt: Date())
+        let session = SessionManifest(outputPath: url.path, startedAt: Date(), mode: mode)
         manifest = session
         session.save()
         SessionRegistry.register(session)
-        transcript.beginPersisting(to: url.deletingPathExtension().appendingPathExtension("txt"))
 
-        // Only set up if the model is already in place. A missing model means
-        // no transcript, never a failed recording.
+        // Only set up if the mode asks for a transcript and the model is
+        // already in place. A missing model means no transcript, never a
+        // failed recording.
         var format: AVAudioFormat?
-        if assets.readiness.isReady, let locale = assets.locale {
-            format = await StreamTranscriber.analyzerFormat(locale: locale)
-            if format == nil {
-                notice = "The speech model reported no usable audio format. Recording without a transcript."
+        if mode.transcribes {
+            transcript.beginPersisting(to: url.deletingPathExtension().appendingPathExtension("txt"))
+            if assets.readiness.isReady, let locale = assets.locale {
+                format = await StreamTranscriber.analyzerFormat(locale: locale)
+                if format == nil {
+                    notice = "The speech model reported no usable audio format. Recording without a transcript."
+                }
             }
         }
 
         do {
-            try await capture.start(baseURL: url, timeline: timeline) { [weak self] microphone, system in
+            try await capture.start(mode: mode, baseURL: url, timeline: timeline) { [weak self] writers in
                 guard let self, let format, let locale = self.assets.locale else { return }
-                for writer in [microphone, system] {
+                for writer in writers {
                     let transcriber = StreamTranscriber(kind: writer.kind, locale: locale)
                     do {
                         let continuation = try await transcriber.start { update in
@@ -211,16 +250,18 @@ final class RecordingSession {
         // short by idle sleep or App Nap.
         activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled],
-            reason: "Recording a conversation"
+            reason: "Recording audio"
         )
 
         startedAt = Date()
         elapsed = 0
-        meterYou = 0
-        meterThem = 0
+        meterLeft = 0
+        meterRight = 0
         phase = .recording
         startMeters()
-        coverage.start(watching: transcript)
+        if mode.transcribes {
+            coverage.start(watching: transcript)
+        }
     }
 
     // MARK: Stop
@@ -231,8 +272,8 @@ final class RecordingSession {
         coverage.stop()
         meterTask?.cancel()
         meterTask = nil
-        meterYou = 0
-        meterThem = 0
+        meterLeft = 0
+        meterRight = 0
 
         let outcome = await capture.stop()
 
@@ -270,25 +311,36 @@ final class RecordingSession {
             return
         }
 
-        let transcriptURL = output.deletingPathExtension().appendingPathExtension("txt")
-        transcript.endPersisting()
-        do {
-            try transcript.write(to: transcriptURL)
-            lastTranscriptURL = transcript.segments.isEmpty ? nil : transcriptURL
-        } catch {
-            notice = [notice, "Could not write the transcript: \(error.localizedDescription)"]
-                .compactMap(\.self).joined(separator: ". ")
+        if mode?.transcribes == true {
+            let transcriptURL = output.deletingPathExtension().appendingPathExtension("txt")
+            transcript.endPersisting()
+            do {
+                try transcript.write(to: transcriptURL)
+                lastTranscriptURL = transcript.segments.isEmpty ? nil : transcriptURL
+            } catch {
+                notice = [notice, "Could not write the transcript: \(error.localizedDescription)"]
+                    .compactMap(\.self).joined(separator: ". ")
+            }
         }
 
+        let report: @Sendable (String) -> Void = { [weak self] message in
+            Task { @MainActor in self?.phase = .finishing(message) }
+        }
         do {
-            let result = try await Mixdown.run(
-                microphone: outcome.microphoneSegments,
-                system: outcome.systemSegments,
-                to: output,
-                progress: { [weak self] message in
-                    Task { @MainActor in self?.phase = .finishing(message) }
-                }
-            )
+            let result: MixdownResult
+            switch mode ?? .conversation {
+            case .systemAudio:
+                result = try await Mixdown.runStereo(
+                    system: outcome.systemSegments, to: output, progress: report
+                )
+            case .conversation:
+                result = try await Mixdown.run(
+                    microphone: outcome.microphoneSegments,
+                    system: outcome.systemSegments,
+                    to: output,
+                    progress: report
+                )
+            }
             // Only now are the per-stream files and the manifest disposable.
             // If anything above threw they stay on disk, and the app offers to
             // finish the job on next launch.
@@ -306,10 +358,15 @@ final class RecordingSession {
 
     private func reportWriteProblems(_ outcome: CaptureOutcome) {
         var problems: [String] = []
-        let streams = [
-            ("Microphone", outcome.microphoneStats, outcome.microphoneSegments),
-            ("Call audio", outcome.systemStats, outcome.systemSegments),
+        var streams = [
+            (outcome.capturedMicrophone ? "Call audio" : "System audio",
+             outcome.systemStats, outcome.systemSegments),
         ]
+        if outcome.capturedMicrophone {
+            streams.insert(
+                ("Microphone", outcome.microphoneStats, outcome.microphoneSegments), at: 0
+            )
+        }
         for (label, stats, segments) in streams {
             if stats.buffersReceived == 0 {
                 problems.append("\(label): ScreenCaptureKit delivered nothing at all")
@@ -365,17 +422,30 @@ final class RecordingSession {
             if Int(now) != Int(elapsed) { elapsed = now }
         }
 
-        let you = capture.microphone?.takeLevels() ?? AudioLevels()
-        let them = capture.system?.takeLevels() ?? AudioLevels()
-        meterYou = max(Self.meterFill(for: you.peak), meterYou - Self.meterDecay)
-        meterThem = max(Self.meterFill(for: them.peak), meterThem - Self.meterDecay)
+        // In Conversation mode the two bars are the two capture streams. In
+        // System Audio mode there is only one stream, so they are its own two
+        // channels instead.
+        let system = capture.system?.takeLevels() ?? AudioLevels()
+        let left: Float
+        let right: Float
+        if mode?.capturesMicrophone == true {
+            left = (capture.microphone?.takeLevels() ?? AudioLevels()).peak
+            right = system.peak
+        } else {
+            left = system.left
+            right = system.right
+        }
+        meterLeft = max(Self.meterFill(for: left), meterLeft - Self.meterDecay)
+        meterRight = max(Self.meterFill(for: right), meterRight - Self.meterDecay)
 
         updateManifest()
 
         let age = capture.secondsSinceLastBuffer()
         var dead: [String] = []
         if let micAge = age.microphone, micAge > Self.deadStreamWarning { dead.append("microphone") }
-        if let systemAge = age.system, systemAge > Self.deadStreamWarning { dead.append("call audio") }
+        if let systemAge = age.system, systemAge > Self.deadStreamWarning {
+            dead.append(mode?.capturesMicrophone == true ? "call audio" : "system audio")
+        }
         notice = dead.isEmpty ? nil : "No \(dead.joined(separator: " or ")) for over 5 seconds."
     }
 
@@ -402,22 +472,22 @@ final class RecordingSession {
 
     // MARK: Files
 
-    private func askWhereToSave() -> URL? {
+    private func askWhereToSave(for mode: RecordingMode) -> URL? {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.wav]
         panel.canCreateDirectories = true
         panel.title = "Save Recording"
-        panel.message = "Choose where to write the WAV file. Your microphone goes to the left channel and the call to the right."
+        panel.message = mode.savePanelMessage
         panel.prompt = "Record"
-        panel.nameFieldStringValue = Self.suggestedFileName()
+        panel.nameFieldStringValue = Self.suggestedFileName(for: mode)
         NSApp.activate(ignoringOtherApps: true)
         return panel.runModal() == .OK ? panel.url : nil
     }
 
-    private static func suggestedFileName() -> String {
+    private static func suggestedFileName(for mode: RecordingMode) -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        return "Conversation \(formatter.string(from: Date())).wav"
+        return "\(mode.fileNamePrefix) \(formatter.string(from: Date())).wav"
     }
 
     private func hasRoom(near url: URL) -> Bool {
