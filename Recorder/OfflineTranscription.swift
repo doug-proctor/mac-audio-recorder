@@ -17,6 +17,7 @@ nonisolated enum OfflineTranscriptionError: LocalizedError {
     case modelUnavailable
     case noFormat
     case nothingRecognised
+    case channelStopped(String)
 
     var errorDescription: String? {
         switch self {
@@ -32,6 +33,8 @@ nonisolated enum OfflineTranscriptionError: LocalizedError {
             "The speech model reported no usable audio format."
         case .nothingRecognised:
             "No speech was recognised in that file."
+        case .channelStopped(let reason):
+            "\(reason)."
         }
     }
 }
@@ -79,12 +82,23 @@ final class OfflineTranscription {
         do {
             let transcript = Transcript()
             let destination = url.deletingPathExtension().appendingPathExtension("txt")
-            try await Self.transcribe(url: url, locale: locale, into: transcript) { [weak self] fraction in
+            let failures = try await Self.transcribe(url: url, locale: locale, into: transcript) { [weak self] fraction in
                 self?.state = .running(fraction)
             }
-            guard !transcript.segments.isEmpty else { throw OfflineTranscriptionError.nothingRecognised }
+            guard !transcript.segments.isEmpty else {
+                if let first = failures.first { throw OfflineTranscriptionError.channelStopped(first) }
+                throw OfflineTranscriptionError.nothingRecognised
+            }
             try transcript.write(to: destination)
-            state = .done(destination, transcript.segments.count)
+            if failures.isEmpty {
+                state = .done(destination, transcript.segments.count)
+            } else {
+                // Keep what was transcribed, but do not report it as complete.
+                state = .failed(
+                    "Wrote \(destination.lastPathComponent), but it is incomplete. "
+                    + failures.joined(separator: ". ") + "."
+                )
+            }
             log.notice("offline transcript written: \(destination.lastPathComponent, privacy: .public)")
         } catch {
             state = .failed(error.localizedDescription)
@@ -101,7 +115,7 @@ final class OfflineTranscription {
         locale: Locale,
         into transcript: Transcript,
         progress: @escaping @MainActor (Double) -> Void
-    ) async throws {
+    ) async throws -> [String] {
         let file = try AVAudioFile(forReading: url)
         let format = file.processingFormat
         guard format.channelCount == 2 else {
@@ -135,6 +149,13 @@ final class OfflineTranscription {
             result[kind] = AVAudioConverter(from: mono, to: analyzerFormat)
         }
 
+        // Each channel's analyser input is stamped from a running count of the
+        // frames already sent to it, for the same reason as in StreamWriter:
+        // 16384 frames at 48 kHz is 5461.33 frames at 16 kHz, so stamping each
+        // block with its file position makes consecutive blocks overlap, and
+        // the analyser ends its results on the first overlap.
+        var nextFrame: [AudioStreamKind: AVAudioFramePosition] = [:]
+
         let readBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: blockFrames)!
         let channelBuffer = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: blockFrames)!
         let ratio = analyzerFormat.sampleRate / mono.sampleRate
@@ -147,6 +168,7 @@ final class OfflineTranscription {
             guard frames > 0, let source = readBuffer.floatChannelData else { break }
 
             let seconds = Double(startFrame) / format.sampleRate
+            let capturedFrame = AVAudioFramePosition((seconds * analyzerFormat.sampleRate).rounded())
 
             for (index, kind) in [AudioStreamKind.microphone, AudioStreamKind.system].enumerated() {
                 channelBuffer.frameLength = readBuffer.frameLength
@@ -166,9 +188,14 @@ final class OfflineTranscription {
                 }
                 guard conversionError == nil, converted.frameLength > 0 else { continue }
 
+                let inputFrame = nextFrame[kind] ?? capturedFrame
+                nextFrame[kind] = inputFrame + AVAudioFramePosition(converted.frameLength)
                 let input = AnalyzerInput(
                     buffer: converted,
-                    bufferStartTime: CMTime(seconds: seconds, preferredTimescale: 48_000)
+                    bufferStartTime: CMTime(
+                        value: CMTimeValue(inputFrame),
+                        timescale: CMTimeScale(analyzerFormat.sampleRate)
+                    )
                 )
                 // The analyser has a bounded queue and yielding never blocks, so
                 // feeding a whole file flat out would overrun it and silently
@@ -185,8 +212,13 @@ final class OfflineTranscription {
 
         for continuation in continuations.values { continuation.finish() }
         continuations = [:]
+        var failures: [String] = []
         for transcriber in transcribers {
             _ = await withTimeout(.seconds(30), operation: { await transcriber.finish() })
+            if let failure = await transcriber.failure {
+                failures.append("The \(transcriber.kind.speakerLabel) channel stopped transcribing: \(failure)")
+            }
         }
+        return failures
     }
 }

@@ -88,6 +88,10 @@ nonisolated final class StreamWriter: NSObject, SCStreamOutput, @unchecked Senda
     /// A gap larger than this is treated as a clock glitch, not real silence.
     /// Padding it would write hundreds of megabytes of zeroes.
     private static let maximumPad: TimeInterval = 30
+    /// How far a buffer's capture timestamp may run ahead of the analyser's
+    /// running clock before it is treated as a real gap. Anything smaller is
+    /// timestamp jitter and resampler rounding.
+    private static let analyzerGapTolerance: TimeInterval = 0.050
 
     let kind: AudioStreamKind
     let queue: DispatchQueue
@@ -114,6 +118,9 @@ nonisolated final class StreamWriter: NSObject, SCStreamOutput, @unchecked Senda
     private var analyzerConverter: AVAudioConverter?
     private var analyzerConverterInput: AVAudioFormat?
     private var analyzerContinuation: AsyncStream<AnalyzerInput>.Continuation?
+    /// Session time at which the next buffer handed to the analyser starts,
+    /// counted in frames at the analyser's sample rate.
+    private var analyzerNextFrame: AVAudioFramePosition?
     private var analyzerStopped = false
     private var segments: [RecordedSegment] = []
     private var currentFormat: AVAudioFormat?
@@ -142,6 +149,7 @@ nonisolated final class StreamWriter: NSObject, SCStreamOutput, @unchecked Senda
     ) {
         analyzerFormat = format
         analyzerContinuation = continuation
+        analyzerNextFrame = nil
         analyzerStopped = false
     }
 
@@ -303,6 +311,7 @@ nonisolated final class StreamWriter: NSObject, SCStreamOutput, @unchecked Senda
         analyzerContinuation = nil
         analyzerConverter = nil
         analyzerConverterInput = nil
+        analyzerNextFrame = nil
         analyzerStopped = true
     }
 
@@ -435,6 +444,16 @@ nonisolated final class StreamWriter: NSObject, SCStreamOutput, @unchecked Senda
     /// The output buffer is allocated fresh every time rather than reused. The
     /// analyser consumes it asynchronously, so a shared scratch buffer would be
     /// overwritten underneath it.
+    ///
+    /// The start time given to the analyser comes from a running count of the
+    /// frames already sent, not from the capture timestamp. When the sample
+    /// rate changes, the converter's output length does not match the time to
+    /// the next capture timestamp: 980 frames at 48 kHz is 326.67 frames at
+    /// 16 kHz, and the converter holds samples back between calls. Stamping
+    /// each buffer with its capture time then makes one buffer end after the
+    /// next one starts, and the analyser ends its results on the first such
+    /// overlap. The capture timestamp is only used to skip forward over a real
+    /// gap.
     private func feedAnalyzer(_ buffer: AVAudioPCMBuffer, at seconds: Double) {
         guard !analyzerStopped,
               let continuation = analyzerContinuation,
@@ -444,6 +463,9 @@ nonisolated final class StreamWriter: NSObject, SCStreamOutput, @unchecked Senda
 
         if analyzerConverter == nil || analyzerConverterInput != buffer.format {
             analyzerConverter = AVAudioConverter(from: buffer.format, to: target)
+            // Call audio arrives in stereo. Without this the converter keeps
+            // only the left channel when going to mono.
+            analyzerConverter?.downmix = true
             analyzerConverterInput = buffer.format
         }
         guard let converter = analyzerConverter else {
@@ -462,7 +484,15 @@ nonisolated final class StreamWriter: NSObject, SCStreamOutput, @unchecked Senda
         }
         guard conversionError == nil, converted.frameLength > 0 else { return }
 
-        let start = CMTime(seconds: seconds, preferredTimescale: 48_000)
+        let rate = target.sampleRate
+        let captured = AVAudioFramePosition((seconds * rate).rounded())
+        var startFrame = analyzerNextFrame ?? captured
+        if captured - startFrame > AVAudioFramePosition(Self.analyzerGapTolerance * rate) {
+            startFrame = captured
+        }
+        analyzerNextFrame = startFrame + AVAudioFramePosition(converted.frameLength)
+
+        let start = CMTime(value: CMTimeValue(startFrame), timescale: CMTimeScale(rate))
         let outcome = continuation.yield(AnalyzerInput(buffer: converted, bufferStartTime: start))
         if case .dropped = outcome {
             // Falling behind is not a routine drop to swallow. A silent hole in

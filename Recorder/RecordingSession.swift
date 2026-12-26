@@ -73,6 +73,10 @@ final class RecordingSession {
     @ObservationIgnored private var outputURL: URL?
     @ObservationIgnored private var transcribers: [StreamTranscriber] = []
     @ObservationIgnored private var manifest: SessionManifest?
+    /// Warnings raised during a recording that stay on screen until it ends.
+    /// The meter loop rewrites `notice` 30 times a second for the dead-stream
+    /// check, and used to wipe these the moment they were set.
+    @ObservationIgnored private var standingNotices: [String] = []
 
     init() {
         capture.onStreamFailure = { [weak self] error in
@@ -192,6 +196,7 @@ final class RecordingSession {
 
         timeline = SessionTimeline()
         outputURL = url
+        standingNotices = []
         transcript.clear()
         transcribers = []
         // Cleared so a transcript from an earlier conversation is not shown
@@ -214,7 +219,7 @@ final class RecordingSession {
             if assets.readiness.isReady, let locale = assets.locale {
                 format = await StreamTranscriber.analyzerFormat(locale: locale)
                 if format == nil {
-                    notice = "The speech model reported no usable audio format. Recording without a transcript."
+                    addStandingNotice("The speech model reported no usable audio format. Recording without a transcript.")
                 }
             }
         }
@@ -225,8 +230,15 @@ final class RecordingSession {
                 for writer in writers {
                     let transcriber = StreamTranscriber(kind: writer.kind, locale: locale)
                     do {
+                        let label = writer.kind.speakerLabel
                         let continuation = try await transcriber.start { update in
                             Task { @MainActor in self.transcript.apply(update) }
+                        } onFailure: { reason in
+                            Task { @MainActor in
+                                self.addStandingNotice(
+                                    "Transcription of \(label) stopped: \(reason). The audio is still being recorded; use Transcribe a file… afterwards"
+                                )
+                            }
                         }
                         writer.queue.sync {
                             writer.attachTranscription(format: format, continuation: continuation)
@@ -235,7 +247,7 @@ final class RecordingSession {
                     } catch {
                         // A second analyser can exceed the system limit. Losing
                         // one stream's transcript must not lose the recording.
-                        self.notice = "Live transcription unavailable for \(writer.kind.speakerLabel): \(error.localizedDescription)"
+                        self.addStandingNotice("Live transcription unavailable for \(writer.kind.speakerLabel): \(error.localizedDescription)")
                         self.log.error("transcriber \(writer.kind.rawValue, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
                     }
                 }
@@ -285,7 +297,7 @@ final class RecordingSession {
             for transcriber in transcribers {
                 if await withTimeout(.seconds(10), operation: { await transcriber.finish() }) == nil {
                     log.error("a transcriber did not finish within 10s; carrying on")
-                    notice = "The transcript may be missing its last few seconds."
+                    appendNotice("The transcript may be missing its last few seconds")
                 }
             }
             transcribers = []
@@ -318,8 +330,7 @@ final class RecordingSession {
                 try transcript.write(to: transcriptURL)
                 lastTranscriptURL = transcript.segments.isEmpty ? nil : transcriptURL
             } catch {
-                notice = [notice, "Could not write the transcript: \(error.localizedDescription)"]
-                    .compactMap(\.self).joined(separator: ". ")
+                appendNotice("Could not write the transcript: \(error.localizedDescription)")
             }
         }
 
@@ -397,7 +408,7 @@ final class RecordingSession {
             )
         }
         if !problems.isEmpty {
-            notice = problems.joined(separator: ". ")
+            appendNotice(problems.joined(separator: ". "))
             log.warning("capture problems: \(self.notice ?? "", privacy: .public)")
         }
     }
@@ -446,7 +457,24 @@ final class RecordingSession {
         if let systemAge = age.system, systemAge > Self.deadStreamWarning {
             dead.append(mode?.capturesMicrophone == true ? "call audio" : "system audio")
         }
-        notice = dead.isEmpty ? nil : "No \(dead.joined(separator: " or ")) for over 5 seconds."
+        var lines = standingNotices
+        if !dead.isEmpty { lines.append("No \(dead.joined(separator: " or ")) for over 5 seconds") }
+        let next = lines.isEmpty ? nil : lines.joined(separator: ". ") + "."
+        // Only publish real changes, so the view is not invalidated every tick.
+        if notice != next { notice = next }
+    }
+
+    /// Keeps a warning on screen for the rest of the recording.
+    private func addStandingNotice(_ message: String) {
+        standingNotices.append(message)
+        appendNotice(message)
+    }
+
+    /// Adds to whatever is already showing instead of replacing it.
+    private func appendNotice(_ message: String) {
+        let trimmed = message.hasSuffix(".") ? String(message.dropLast()) : message
+        let existing = notice.map { $0.hasSuffix(".") ? String($0.dropLast()) : $0 }
+        notice = [existing, trimmed].compactMap(\.self).joined(separator: ". ") + "."
     }
 
     /// Keeps the on-disk manifest in step with the segments actually open.

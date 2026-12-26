@@ -28,6 +28,10 @@ actor StreamTranscriber {
     private var continuation: AsyncStream<AnalyzerInput>.Continuation?
     private var consumer: Task<Void, Never>?
 
+    /// Why the results ended early, if they did. Once set, this stream
+    /// produces no more text for the rest of the recording.
+    private(set) var failure: String?
+
     init(kind: AudioStreamKind, locale: Locale) {
         self.kind = kind
         self.transcriber = SpeechAssets.makeTranscriber(locale: locale)
@@ -42,8 +46,14 @@ actor StreamTranscriber {
     }
 
     /// Starts analysis and hands back the continuation the writer feeds.
-    func start(onUpdate: @escaping @Sendable (TranscriptUpdate) -> Void) async throws
-        -> AsyncStream<AnalyzerInput>.Continuation {
+    ///
+    /// `onFailure` is called if the results end with an error. Until this
+    /// existed that only went to the log, so a stream could stop transcribing
+    /// at the start of a call and nothing on screen would say so.
+    func start(
+        onUpdate: @escaping @Sendable (TranscriptUpdate) -> Void,
+        onFailure: @escaping @Sendable (String) -> Void = { _ in }
+    ) async throws -> AsyncStream<AnalyzerInput>.Continuation {
         let (stream, continuation) = AsyncStream.makeStream(
             of: AnalyzerInput.self,
             bufferingPolicy: .bufferingOldest(Self.queueDepth)
@@ -68,6 +78,8 @@ actor StreamTranscriber {
                 }
             } catch {
                 log.error("\(kind.rawValue, privacy: .public) results ended: \(error.localizedDescription, privacy: .public)")
+                self.failure = error.localizedDescription
+                onFailure(error.localizedDescription)
             }
         }
 
